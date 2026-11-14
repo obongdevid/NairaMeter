@@ -1,0 +1,89 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  USER
+}
+
+enum TransactionType {
+  TOPUP
+  DEBIT
+  ADJUSTMENT
+}
+
+model User {
+  id          String   @id @default(uuid())
+  email       String   @unique
+  name        String
+  role        Role     @default(USER)
+  // All money is stored in kobo (integer) to avoid float errors.
+  balanceKobo Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  billingConfig BillingConfig?
+  transactions  Transaction[]
+  sessions      Session[]
+}
+
+// Per-user billing controls, editable by admins.
+model BillingConfig {
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  enabled     Boolean  @default(true)
+  // Charge per minute online. Default ₦1 = 100 kobo.
+  rateKobo    Int      @default(100)
+  // Optional active billing window, as minutes since midnight (0-1439) in `timezone`.
+  // Both null = bill at any time. If start > end the window wraps past midnight.
+  windowStart Int?
+  windowEnd   Int?
+  timezone    String   @default("Africa/Lagos")
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// Ledger: every balance change is a row. amountKobo is always positive;
+// `type` says whether it added or removed money.
+model Transaction {
+  id                String          @id @default(uuid())
+  userId            String
+  type              TransactionType
+  amountKobo        Int
+  balanceAfterKobo  Int
+  description       String?
+  // Paystack reference for top-ups. Unique => webhook retries can't double-credit.
+  reference         String?         @unique
+  // Billing minute (e.g. "2026-11-14T10:05") for debits. Unique per user =>
+  // the cron can never debit the same user twice for the same minute.
+  periodKey         String?
+  createdAt         DateTime        @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, periodKey])
+  @@index([userId, createdAt])
+  @@index([createdAt])
+}
+
+// One row per open socket connection. A user is "online" if any row
+// has disconnectedAt = null.
+model Session {
+  id             String    @id @default(uuid())
+  userId         String
+  socketId       String    @unique
+  connectedAt    DateTime  @default(now())
+  disconnectedAt DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, disconnectedAt])
+}
