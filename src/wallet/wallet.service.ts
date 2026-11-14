@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { BillingService } from '../billing/billing.service';
+import { allowedOrigins } from '../common/cors';
 import { PresenceGateway } from '../presence/presence.gateway';
 import { PrismaService } from '../prisma/prisma.service';
 import { PaystackService } from './paystack.service';
@@ -47,7 +48,8 @@ export class WalletService {
       select: { email: true },
     });
     const reference = `nm_${randomUUID()}`;
-    const frontend = this.config.get('FRONTEND_URL') ?? 'http://localhost:3000';
+    // FRONTEND_URL may list several origins; the first is where Paystack returns users.
+    const frontend = allowedOrigins()[0];
 
     const { authorizationUrl } = await this.paystack.initialize({
       email: user.email,
