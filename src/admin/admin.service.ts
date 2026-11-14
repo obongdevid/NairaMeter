@@ -26,9 +26,18 @@ export class AdminService {
         _count: { select: { sessions: { where: { disconnectedAt: null } } } },
       },
     });
+    // When each customer was last charged, so the dashboard can show their next charge.
+    const last = await this.prisma.transaction.groupBy({
+      by: ['userId'],
+      where: { type: 'DEBIT' },
+      _max: { createdAt: true },
+    });
+    const lastAt = new Map(last.map((l) => [l.userId, l._max.createdAt]));
+
     return users.map(({ _count, ...u }) => ({
       ...u,
       online: _count.sessions > 0,
+      lastDebitAt: lastAt.get(u.id) ?? null,
     }));
   }
 
