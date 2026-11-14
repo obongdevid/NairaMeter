@@ -19,16 +19,12 @@ const users = [
 ];
 
 async function main() {
+  await prisma.billingSettings.upsert({ where: { id: 1 }, update: {}, create: { id: 1 } });
   for (const u of users) {
     const user = await prisma.user.upsert({
       where: { email: u.email },
       update: {},
       create: u,
-    });
-    await prisma.billingConfig.upsert({
-      where: { userId: user.id },
-      update: {},
-      create: { userId: user.id },
     });
     console.log(`${user.role.padEnd(5)} ${user.email}  id=${user.id}`);
   }

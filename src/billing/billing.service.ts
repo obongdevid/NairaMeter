@@ -3,9 +3,11 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { PresenceGateway } from '../presence/presence.gateway';
 import { PrismaService } from '../prisma/prisma.service';
 import { isWithinWindow, periodKeyFor } from './billing-window';
+import { BillingSettingsService, PERIOD_MS } from './billing-settings.service';
 
-const DEFAULT_RATE_KOBO = 100; // ₦1
 const BATCH_SIZE = 4; // keep below the DB pool size (5)
+/** The cron may fire a hair early; don't skip a customer for being 30s short. */
+const SLACK_MS = 30_000;
 
 type ChargeResult =
   | { status: 'charged'; balanceKobo: number; transaction: ChargedTx }
@@ -34,6 +36,7 @@ export class BillingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: PresenceGateway,
+    private readonly settings: BillingSettingsService,
   ) {}
 
   /** Called by the top-up flow. Returns true if the user was locked out. */
@@ -58,41 +61,47 @@ export class BillingService {
   }
 
   async billOnlineUsers(now: Date) {
-    const periodKey = periodKeyFor(now);
+    const settings = await this.settings.get();
+    if (!settings.enabled || settings.amountKobo <= 0) return;
+    if (!isWithinWindow(now, settings.windowStart, settings.windowEnd, settings.timezone)) {
+      return;
+    }
 
-    const candidates = await this.prisma.user.findMany({
-      where: {
-        role: 'USER',
-        sessions: { some: { disconnectedAt: null } },
-      },
-      select: { id: true, name: true, billingConfig: true },
+    const periodKey = periodKeyFor(now);
+    const amount = settings.amountKobo;
+    const periodMs = PERIOD_MS[settings.period];
+
+    const online = await this.prisma.user.findMany({
+      where: { role: 'USER', sessions: { some: { disconnectedAt: null } } },
+      select: { id: true, name: true },
     });
 
-    // Users with no config row fall back to defaults (enabled, ₦1/min, always).
-    const due = candidates
-      .map((u) => ({
-        user: { id: u.id, name: u.name },
-        rate: u.billingConfig?.rateKobo ?? DEFAULT_RATE_KOBO,
-        enabled: u.billingConfig?.enabled ?? true,
-        inWindow: isWithinWindow(
-          now,
-          u.billingConfig?.windowStart ?? null,
-          u.billingConfig?.windowEnd ?? null,
-          u.billingConfig?.timezone ?? 'Africa/Lagos',
-        ),
-      }))
-      .filter((c) => c.enabled && c.inWindow && c.rate > 0);
+    // Charged at the start of each period: due if their last debit is at
+    // least one full period old (or they've never been charged).
+    let due: BillableUser[] = online;
+    if (settings.period !== 'MINUTE' && online.length) {
+      const last = await this.prisma.transaction.groupBy({
+        by: ['userId'],
+        where: { type: 'DEBIT', userId: { in: online.map((u) => u.id) } },
+        _max: { createdAt: true },
+      });
+      const lastAt = new Map(last.map((l) => [l.userId, l._max.createdAt]));
+      due = online.filter((u) => {
+        const t = lastAt.get(u.id);
+        return !t || now.getTime() - t.getTime() >= periodMs - SLACK_MS;
+      });
+    }
 
     let charged = 0;
     for (let i = 0; i < due.length; i += BATCH_SIZE) {
       const batch = due.slice(i, i + BATCH_SIZE);
       const results = await Promise.allSettled(
-        batch.map((c) => this.billUser(c.user, c.rate, periodKey)),
+        batch.map((u) => this.billUser(u, amount, settings.period === 'MINUTE', periodKey)),
       );
       results.forEach((r, idx) => {
         if (r.status === 'rejected') {
           this.logger.error(
-            `Billing ${batch[idx].user.id} failed: ${(r.reason as Error).message}`,
+            `Billing ${batch[idx].id} failed: ${(r.reason as Error).message}`,
           );
         } else if (r.value === 'charged') {
           charged++;
@@ -100,15 +109,20 @@ export class BillingService {
       });
     }
 
-    if (candidates.length) {
+    if (online.length) {
       this.logger.log(
-        `${periodKey}: ${candidates.length} online, ${due.length} billable, ${charged} charged`,
+        `${periodKey}: ${online.length} online, ${due.length} due, ${charged} charged`,
       );
     }
   }
 
-  private async billUser(user: BillableUser, rate: number, periodKey: string) {
-    const result = await this.charge(user.id, rate, periodKey);
+  private async billUser(
+    user: BillableUser,
+    amount: number,
+    everyMinute: boolean,
+    periodKey: string,
+  ) {
+    const result = await this.charge(user.id, amount, periodKey);
 
     if (result.status === 'charged') {
       const { balanceKobo, transaction } = result;
@@ -123,8 +137,9 @@ export class BillingService {
         balanceAfterKobo: balanceKobo,
         at: transaction.createdAt,
       });
-      // Can't afford the next minute => lock out now.
-      if (balanceKobo < rate) this.lock(user, balanceKobo);
+      // Per-minute billing: warn as soon as the next minute can't be covered.
+      // Longer periods: they're paid up, so only lock when a charge fails.
+      if (everyMinute && balanceKobo < amount) this.lock(user, balanceKobo);
       else this.locked.delete(user.id);
     } else if (result.status === 'insufficient') {
       const { balanceKobo } = await this.prisma.user.findUniqueOrThrow({
@@ -148,20 +163,20 @@ export class BillingService {
   }
 
   /**
-   * Atomic debit. The conditional UPDATE (balance >= rate) can never overdraw,
+   * Atomic debit. The conditional UPDATE (balance >= amount) can never overdraw,
    * and the unique (userId, periodKey) row makes a repeated tick for the same
    * minute roll the whole transaction back.
    */
   private async charge(
     userId: string,
-    rate: number,
+    amount: number,
     periodKey: string,
   ): Promise<ChargeResult> {
     try {
       return await this.prisma.$transaction(async (tx) => {
         const { count } = await tx.user.updateMany({
-          where: { id: userId, balanceKobo: { gte: rate } },
-          data: { balanceKobo: { decrement: rate } },
+          where: { id: userId, balanceKobo: { gte: amount } },
+          data: { balanceKobo: { decrement: amount } },
         });
         if (count === 0) return { status: 'insufficient' } as const;
 
@@ -173,10 +188,10 @@ export class BillingService {
           data: {
             userId,
             type: 'DEBIT',
-            amountKobo: rate,
+            amountKobo: amount,
             balanceAfterKobo: balanceKobo,
             periodKey,
-            description: 'Per-minute usage',
+            description: 'Usage charge',
           },
           select: {
             id: true,

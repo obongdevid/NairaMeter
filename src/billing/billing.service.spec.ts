@@ -1,19 +1,24 @@
 import { BillingService } from './billing.service';
 
 const NOW = new Date('2026-11-14T10:05:00Z');
+const MIN_SETTINGS = {
+  enabled: true,
+  amountKobo: 100,
+  period: 'MINUTE',
+  windowStart: null,
+  windowEnd: null,
+  timezone: 'Africa/Lagos',
+};
 
 function setup(opts: {
-  candidates?: unknown[];
+  settings?: Record<string, unknown>;
+  online?: unknown[];
+  lastDebits?: { userId: string; _max: { createdAt: Date | null } }[];
   tx?: Partial<Record<'updateMany' | 'findUniqueOrThrow', jest.Mock>>;
   txError?: unknown;
   balanceOutsideTx?: number;
 }) {
-  const created = {
-    id: 't1',
-    amountKobo: 100,
-    balanceAfterKobo: 900,
-    createdAt: NOW,
-  };
+  const created = { id: 't1', amountKobo: 100, balanceAfterKobo: 900, createdAt: NOW };
   const tx = {
     user: {
       updateMany: opts.tx?.updateMany ?? jest.fn().mockResolvedValue({ count: 1 }),
@@ -24,20 +29,18 @@ function setup(opts: {
   };
   const prisma = {
     user: {
-      findMany: jest.fn().mockResolvedValue(
-        opts.candidates ?? [{ id: 'u1', name: 'Ada', billingConfig: null }],
-      ),
-      findUniqueOrThrow: jest
-        .fn()
-        .mockResolvedValue({ balanceKobo: opts.balanceOutsideTx ?? 0 }),
+      findMany: jest.fn().mockResolvedValue(opts.online ?? [{ id: 'u1', name: 'Ada' }]),
+      findUniqueOrThrow: jest.fn().mockResolvedValue({ balanceKobo: opts.balanceOutsideTx ?? 0 }),
     },
+    transaction: { groupBy: jest.fn().mockResolvedValue(opts.lastDebits ?? []) },
     $transaction: jest.fn(async (cb: (t: typeof tx) => unknown) => {
       if (opts.txError) throw opts.txError;
       return cb(tx);
     }),
   };
   const gateway = { emitToUser: jest.fn(), emitToAdmins: jest.fn() };
-  const service = new BillingService(prisma as never, gateway as never);
+  const settings = { get: jest.fn().mockResolvedValue({ ...MIN_SETTINGS, ...opts.settings }) };
+  const service = new BillingService(prisma as never, gateway as never, settings as never);
   return { service, prisma, gateway, tx };
 }
 
@@ -68,27 +71,58 @@ describe('BillingService', () => {
     expect(gateway.emitToAdmins).not.toHaveBeenCalled();
   });
 
-  it('skips users whose billing is disabled or has no rate', async () => {
-    const { service, prisma } = setup({
-      candidates: [
-        { id: 'u1', name: 'A', billingConfig: { enabled: false, rateKobo: 100, timezone: 'Africa/Lagos' } },
-        { id: 'u2', name: 'B', billingConfig: { enabled: true, rateKobo: 0, timezone: 'Africa/Lagos' } },
-      ],
-    });
+  it('bills nobody when billing is switched off globally', async () => {
+    const { service, prisma } = setup({ settings: { enabled: false } });
+    await service.billOnlineUsers(NOW);
+    expect(prisma.user.findMany).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('bills nobody outside the global billing window', async () => {
+    // 10:05Z = 11:05 Lagos, window 22:00-23:00
+    const { service, prisma } = setup({ settings: { windowStart: 1320, windowEnd: 1380 } });
     await service.billOnlineUsers(NOW);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
-  it('uses the per-user rate', async () => {
+  it('uses the global amount for every customer', async () => {
     const { service, tx } = setup({
-      candidates: [
-        { id: 'u1', name: 'A', billingConfig: { enabled: true, rateKobo: 250, timezone: 'Africa/Lagos', windowStart: null, windowEnd: null } },
-      ],
+      settings: { amountKobo: 250 },
+      online: [{ id: 'u1', name: 'A' }, { id: 'u2', name: 'B' }],
     });
     await service.billOnlineUsers(NOW);
+    expect(tx.user.updateMany).toHaveBeenCalledTimes(2);
     expect(tx.user.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ data: { balanceKobo: { decrement: 250 } } }),
     );
+  });
+
+  describe('hourly billing', () => {
+    const hourly = { period: 'HOUR', amountKobo: 200 };
+
+    it('charges a customer who has never been charged', async () => {
+      const { service, tx } = setup({ settings: hourly });
+      await service.billOnlineUsers(NOW);
+      expect(tx.user.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('skips a customer charged less than an hour ago', async () => {
+      const { service, prisma } = setup({
+        settings: hourly,
+        lastDebits: [{ userId: 'u1', _max: { createdAt: new Date('2026-11-14T09:30:00Z') } }],
+      });
+      await service.billOnlineUsers(NOW);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('charges again once a full hour has passed', async () => {
+      const { service, tx } = setup({
+        settings: hourly,
+        lastDebits: [{ userId: 'u1', _max: { createdAt: new Date('2026-11-14T09:05:00Z') } }],
+      });
+      await service.billOnlineUsers(NOW);
+      expect(tx.user.updateMany).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('locks the user out once, when funds are insufficient', async () => {
@@ -104,7 +138,7 @@ describe('BillingService', () => {
     expect(gateway.emitToUser).not.toHaveBeenCalledWith('u1', 'balance:update', expect.anything());
   });
 
-  it('locks out right after the last affordable minute, and clearLock reports it', async () => {
+  it('per-minute billing locks out right after the last affordable minute', async () => {
     const { service, gateway } = setup({
       tx: { findUniqueOrThrow: jest.fn().mockResolvedValue({ balanceKobo: 40 }) },
     });
@@ -112,5 +146,15 @@ describe('BillingService', () => {
     expect(gateway.emitToUser).toHaveBeenCalledWith('u1', 'wallet:locked', { balanceKobo: 40 });
     expect(service.clearLock('u1')).toBe(true);
     expect(service.clearLock('u1')).toBe(false);
+  });
+
+  it('hourly billing does not lock a customer who just paid, even if low', async () => {
+    const { service, gateway } = setup({
+      settings: { period: 'HOUR', amountKobo: 200 },
+      tx: { findUniqueOrThrow: jest.fn().mockResolvedValue({ balanceKobo: 40 }) },
+    });
+    await service.billOnlineUsers(NOW);
+    const locks = gateway.emitToUser.mock.calls.filter((c) => c[1] === 'wallet:locked');
+    expect(locks).toHaveLength(0);
   });
 });

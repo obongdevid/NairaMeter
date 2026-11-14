@@ -80,6 +80,11 @@ export class PresenceGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.server.to(userRoom(userId)).emit(event, payload);
   }
 
+  /** Broadcast to every connected client (e.g. global billing changes). */
+  emitToAll(event: string, payload: unknown) {
+    this.server.emit(event, payload);
+  }
+
   emitToAdmins(event: string, payload: unknown) {
     this.server.to(ADMINS_ROOM).emit(event, payload);
   }

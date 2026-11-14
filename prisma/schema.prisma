@@ -29,26 +29,30 @@ model User {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  billingConfig BillingConfig?
   transactions  Transaction[]
   sessions      Session[]
 }
 
-// Per-user billing controls, editable by admins.
-model BillingConfig {
-  id          String   @id @default(uuid())
-  userId      String   @unique
-  enabled     Boolean  @default(true)
-  // Charge per minute online. Default ₦1 = 100 kobo.
-  rateKobo    Int      @default(100)
+enum BillingPeriod {
+  MINUTE
+  HOUR
+  DAY
+}
+
+// Global billing rules (single row, id = 1), edited by admins. Applies to everyone.
+// A customer is charged amountKobo at the start of each period while online.
+model BillingSettings {
+  id          Int           @id @default(1)
+  enabled     Boolean       @default(true)
+  // Default ₦1 = 100 kobo.
+  amountKobo  Int           @default(100)
+  period      BillingPeriod @default(MINUTE)
   // Optional active billing window, as minutes since midnight (0-1439) in `timezone`.
   // Both null = bill at any time. If start > end the window wraps past midnight.
   windowStart Int?
   windowEnd   Int?
-  timezone    String   @default("Africa/Lagos")
-  updatedAt   DateTime @updatedAt
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  timezone    String        @default("Africa/Lagos")
+  updatedAt   DateTime      @updatedAt
 }
 
 // Ledger: every balance change is a row. amountKobo is always positive;
