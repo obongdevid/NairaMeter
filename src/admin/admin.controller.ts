@@ -13,6 +13,12 @@ export class AdminController {
     return this.admin.listUsers();
   }
 
+  /** Permanent all-time total of usage charges across all users. */
+  @Get('stats')
+  stats() {
+    return this.admin.revenueStats();
+  }
+
   @Get('billing')
   getBilling() {
     return this.admin.getSettings();
@@ -30,7 +36,7 @@ export class AdminController {
   }
 
   @Get('transactions')
-  transactions(@Query('limit') limit?: string) {
-    return this.admin.recentTransactions(limit);
+  transactions(@Query('limit') limit?: string, @Query('cursor') cursor?: string) {
+    return this.admin.recentTransactions(limit, cursor);
   }
 }
