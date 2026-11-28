@@ -14,7 +14,7 @@ export class TransactionsController {
     @Query('limit') limitParam?: string,
     @Query('cursor') cursor?: string,
   ) {
-    const limit = Math.min(Math.max(Number(limitParam) || 50, 1), 200);
+    const limit = Math.min(Math.max(Number(limitParam) || 30, 1), 200);
     const rows = await this.prisma.transaction.findMany({
       where: { userId: user.id },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
