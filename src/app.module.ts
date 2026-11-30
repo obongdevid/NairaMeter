@@ -10,6 +10,7 @@ import { PrismaModule } from './prisma/prisma.module';
 import { TransactionsModule } from './transactions/transactions.module';
 import { UsersModule } from './users/users.module';
 import { WalletModule } from './wallet/wallet.module';
+import { ApiHealthController } from './api-health/api-health.controller';
 
 @Module({
   imports: [
@@ -25,5 +26,6 @@ import { WalletModule } from './wallet/wallet.module';
     AdminModule,
     HealthModule,
   ],
+  controllers: [ApiHealthController],
 })
 export class AppModule {}
