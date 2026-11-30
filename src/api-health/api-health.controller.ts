@@ -5,7 +5,10 @@ import { Public } from 'src/auth/public.decorator';
 export class ApiHealthController {
     @Public()
     @Get()
-    live(): string{
-        return "server active"
+    live(): {success:boolean, data: string} {
+        return {
+            "success": true,
+            "data": "Server is Up"
+        }
     }
 }
